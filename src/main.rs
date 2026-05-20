@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::io::{BufRead, BufReader, Write as IoWrite};
 use std::path::PathBuf;
 
 // ── 配置结构体 ────────────────────────────────────────────────
@@ -237,6 +238,99 @@ pub fn get_git_info() -> Result<GitInfo> {
     let short_hash = run_git(&["rev-parse", "--short=7", "HEAD"])?;
 
     Ok(GitInfo { project, branch, short_hash })
+}
+
+// ── Copilot 执行 ──────────────────────────────────────────────
+
+pub fn run_copilot(prompt: &str) -> Result<String> {
+    let mut child = std::process::Command::new("copilot")
+        .args(["-p", prompt])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit())
+        .spawn()
+        .context("无法启动 copilot 命令，请确认已安装并在 PATH 中")?;
+
+    let stdout = child.stdout.take().context("无法获取 copilot stdout")?;
+    let reader = BufReader::new(stdout);
+    let mut full_output = String::new();
+    let stdout_handle = std::io::stdout();
+
+    for line in reader.lines() {
+        let line = line.context("读取 copilot 输出时出错")?;
+        println!("{}", line);
+        stdout_handle.lock().flush().ok();
+        full_output.push_str(&line);
+        full_output.push('\n');
+    }
+
+    let status = child.wait().context("等待 copilot 进程结束时出错")?;
+    if !status.success() {
+        anyhow::bail!("copilot 命令退出码非零: {:?}", status.code());
+    }
+    Ok(full_output)
+}
+
+// ── 报告上传 ──────────────────────────────────────────────────
+
+pub fn upload_report(config: &Config, filename: &str, content: &str) -> Result<String> {
+    match config.upload.method.as_str() {
+        "http" => upload_http(&config.upload.http, filename, content),
+        "smb" => upload_smb(&config.upload.smb, filename, content),
+        other => anyhow::bail!("不支持的上传方式: {}", other),
+    }
+}
+
+fn upload_http(cfg: &HttpUploadConfig, filename: &str, content: &str) -> Result<String> {
+    if cfg.url.is_empty() {
+        anyhow::bail!("HTTP 上传 URL 未配置");
+    }
+    let client = reqwest::blocking::Client::new();
+    let part = reqwest::blocking::multipart::Part::text(content.to_string())
+        .file_name(filename.to_string())
+        .mime_str("text/markdown")?;
+    let form = reqwest::blocking::multipart::Form::new().part("file", part);
+    let mut req = client.post(&cfg.url).multipart(form);
+    if !cfg.token.is_empty() {
+        req = req.header("Authorization", format!("Bearer {}", cfg.token));
+    }
+    let resp = req.send().context("HTTP 上传请求失败")?;
+    if !resp.status().is_success() {
+        anyhow::bail!("HTTP 上传返回非成功状态码: {}", resp.status());
+    }
+    // 返回报告在 Nginx 上的推断 URL（将 upload 路径替换为 reports 路径）
+    let base = cfg.url.trim_end_matches("/upload").trim_end_matches('/');
+    Ok(format!("{}/reports/{}", base, filename))
+}
+
+fn upload_smb(cfg: &SmbUploadConfig, filename: &str, content: &str) -> Result<String> {
+    if cfg.path.is_empty() {
+        anyhow::bail!("SMB 路径未配置");
+    }
+    let dest = PathBuf::from(&cfg.path).join(filename);
+    std::fs::write(&dest, content)
+        .with_context(|| format!("无法写入 SMB 路径: {}", dest.display()))?;
+    Ok(dest.display().to_string())
+}
+
+// ── Commit Amend ─────────────────────────────────────────────
+
+pub fn amend_commit_with_report(report_path: &std::path::Path) -> Result<()> {
+    // 获取当前 commit message
+    let current_msg = run_git(&["log", "-1", "--format=%B"])?;
+    let report_line = format!("\nCR-Report: {}", report_path.display());
+    // 避免重复追加
+    if current_msg.contains("CR-Report:") {
+        return Ok(());
+    }
+    let new_msg = format!("{}{}", current_msg.trim_end(), report_line);
+    let status = std::process::Command::new("git")
+        .args(["commit", "--amend", "-m", &new_msg])
+        .status()
+        .context("无法执行 git commit --amend")?;
+    if !status.success() {
+        anyhow::bail!("git commit --amend 失败");
+    }
+    Ok(())
 }
 
 fn main() -> Result<()> {
