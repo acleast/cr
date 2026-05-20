@@ -107,6 +107,55 @@ pub fn load_config() -> Result<Config> {
     Ok(config)
 }
 
+// ── Git 信息 ──────────────────────────────────────────────────
+
+#[derive(Debug, Clone)]
+pub struct GitInfo {
+    pub project: String,
+    pub branch: String,
+    pub short_hash: String,
+}
+
+pub fn sanitize_name(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_alphanumeric() || c == '-' || c == '.' { c } else { '-' })
+        .collect()
+}
+
+pub fn report_filename(project: &str, branch: &str, short_hash: &str) -> String {
+    format!("cr-report-{}-{}-{}.md", project, branch, short_hash)
+}
+
+fn run_git(args: &[&str]) -> Result<String> {
+    let output = std::process::Command::new("git")
+        .args(args)
+        .output()
+        .with_context(|| format!("无法执行 git {:?}", args))?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "git {} 失败: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+pub fn get_git_info() -> Result<GitInfo> {
+    let toplevel = run_git(&["rev-parse", "--show-toplevel"])?;
+    let project = std::path::PathBuf::from(&toplevel)
+        .file_name()
+        .map(|n| sanitize_name(&n.to_string_lossy()))
+        .unwrap_or_else(|| "unknown".to_string());
+
+    let branch_raw = run_git(&["rev-parse", "--abbrev-ref", "HEAD"])?;
+    let branch = sanitize_name(&branch_raw);
+
+    let short_hash = run_git(&["rev-parse", "--short=7", "HEAD"])?;
+
+    Ok(GitInfo { project, branch, short_hash })
+}
+
 fn main() -> Result<()> {
     let _config = match load_config() {
         Ok(cfg) => cfg,

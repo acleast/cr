@@ -28,3 +28,17 @@ path = ""
     assert_eq!(config.upload.method, "http");
     assert_eq!(config.upload.http.url, "http://example.com/upload");
 }
+
+#[test]
+fn test_sanitize_branch_name() {
+    assert_eq!(cr::sanitize_name("feature/login"), "feature-login");
+    assert_eq!(cr::sanitize_name("fix/bug#123"), "fix-bug-123");
+    assert_eq!(cr::sanitize_name("main"), "main");
+    assert_eq!(cr::sanitize_name("release/v1.0.0"), "release-v1.0.0");
+}
+
+#[test]
+fn test_report_filename_format() {
+    let name = cr::report_filename("myapp", "feature-login", "abc1234");
+    assert_eq!(name, "cr-report-myapp-feature-login-abc1234.md");
+}
