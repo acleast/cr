@@ -107,6 +107,25 @@ pub fn load_config() -> Result<Config> {
     Ok(config)
 }
 
+// ── 关键词解析 ─────────────────────────────────────────────────
+
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub enum Verdict {
+    Approve,
+    Reject,
+    Unknown,
+}
+
+pub fn parse_verdict(output: &str) -> Verdict {
+    if output.contains("不建议合并") {
+        Verdict::Reject
+    } else if output.contains("建议合并") {
+        Verdict::Approve
+    } else {
+        Verdict::Unknown
+    }
+}
+
 // ── 报告目录与文件管理 ─────────────────────────────────────────
 
 pub fn reports_dir(config: &Config) -> Result<PathBuf> {

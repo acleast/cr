@@ -1,5 +1,6 @@
 use std::io::Write;
 use tempfile::NamedTempFile;
+use cr::Verdict;
 
 #[test]
 fn test_load_config_from_toml() {
@@ -58,4 +59,24 @@ fn test_find_existing_report_not_found() {
     let dir = tempfile::tempdir().unwrap();
     let result = cr::find_existing_report(dir.path(), "cr-report-myapp-main-abc1234.md");
     assert!(result.is_none());
+}
+
+#[test]
+fn test_verdict_reject() {
+    assert_eq!(cr::parse_verdict("经过review，不建议合并"), Verdict::Reject);
+}
+
+#[test]
+fn test_verdict_approve() {
+    assert_eq!(cr::parse_verdict("代码质量不错，建议合并"), Verdict::Approve);
+}
+
+#[test]
+fn test_verdict_reject_takes_priority() {
+    assert_eq!(cr::parse_verdict("虽有亮点但不建议合并，建议合并后再检查"), Verdict::Reject);
+}
+
+#[test]
+fn test_verdict_unknown() {
+    assert_eq!(cr::parse_verdict("代码看起来还行，没有明显问题"), Verdict::Unknown);
 }
