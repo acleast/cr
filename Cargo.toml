@@ -15,5 +15,10 @@ serde = { version = "1", features = ["derive"] }
 chrono = "0.4"
 anyhow = "1"
 
+[lib]
+name = "cr"
+path = "src/main.rs"
+crate-type = ["lib"]
+
 [dev-dependencies]
 tempfile = "3"
