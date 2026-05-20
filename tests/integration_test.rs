@@ -80,3 +80,26 @@ fn test_verdict_reject_takes_priority() {
 fn test_verdict_unknown() {
     assert_eq!(cr::parse_verdict("代码看起来还行，没有明显问题"), Verdict::Unknown);
 }
+
+#[test]
+fn test_generate_report_contains_key_fields() {
+    let info = cr::GitInfo {
+        project: "myapp".to_string(),
+        branch: "main".to_string(),
+        short_hash: "abc1234".to_string(),
+    };
+    let report = cr::generate_report(
+        &info,
+        "这是 copilot 的输出内容，建议合并",
+        &cr::Verdict::Approve,
+        Some("http://server/reports/cr-report-myapp-main-abc1234.md"),
+        true,
+    );
+    assert!(report.contains("myapp"));
+    assert!(report.contains("main"));
+    assert!(report.contains("abc1234"));
+    assert!(report.contains("✅ 建议合并"));
+    assert!(report.contains("这是 copilot 的输出内容"));
+    assert!(report.contains("http://server/reports/"));
+    assert!(report.contains("✅ 已执行"));
+}

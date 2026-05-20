@@ -107,6 +107,51 @@ pub fn load_config() -> Result<Config> {
     Ok(config)
 }
 
+// ── 报告生成 ──────────────────────────────────────────────────
+
+pub fn generate_report(
+    info: &GitInfo,
+    copilot_output: &str,
+    verdict: &Verdict,
+    upload_url: Option<&str>,
+    pushed: bool,
+) -> String {
+    let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let verdict_str = match verdict {
+        Verdict::Approve => "✅ 建议合并",
+        Verdict::Reject => "❌ 不建议合并",
+        Verdict::Unknown => "⚠️ 无法判断",
+    };
+    let push_str = if pushed { "✅ 已执行" } else { "⏭️ 已跳过" };
+    let upload_str = match upload_url {
+        Some(url) => url.to_string(),
+        None => "未上传".to_string(),
+    };
+    format!(
+        "# CR Review Report\n\n\
+        - **时间**: {now}\n\
+        - **项目**: {project}\n\
+        - **分支**: {branch}\n\
+        - **Git Commit**: {hash}\n\
+        - **结论**: {verdict}\n\n\
+        ---\n\n\
+        ## Copilot Review 输出\n\n\
+        {output}\n\n\
+        ---\n\n\
+        ## 执行结果\n\n\
+        - 报告已上传: {upload}\n\
+        - Git Push: {push}\n",
+        now = now,
+        project = info.project,
+        branch = info.branch,
+        hash = info.short_hash,
+        verdict = verdict_str,
+        output = copilot_output,
+        upload = upload_str,
+        push = push_str,
+    )
+}
+
 // ── 关键词解析 ─────────────────────────────────────────────────
 
 #[derive(Debug, PartialEq, Eq, Clone)]
