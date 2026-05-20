@@ -257,8 +257,12 @@ pub fn run_copilot(prompt: &str) -> Result<String> {
 
     for line in reader.lines() {
         let line = line.context("读取 copilot 输出时出错")?;
-        println!("{}", line);
-        stdout_handle.lock().flush().ok();
+        {
+            let mut out = stdout_handle.lock();
+            out.write_all(line.as_bytes()).context("写入终端失败")?;
+            out.write_all(b"\n").context("写入终端失败")?;
+            out.flush().context("刷新终端失败")?;
+        }
         full_output.push_str(&line);
         full_output.push('\n');
     }
@@ -298,7 +302,7 @@ fn upload_http(cfg: &HttpUploadConfig, filename: &str, content: &str) -> Result<
         anyhow::bail!("HTTP 上传返回非成功状态码: {}", resp.status());
     }
     // 返回报告在 Nginx 上的推断 URL（将 upload 路径替换为 reports 路径）
-    let base = cfg.url.trim_end_matches("/upload").trim_end_matches('/');
+    let base = cfg.url.strip_suffix("/upload").unwrap_or(&cfg.url).trim_end_matches('/');
     Ok(format!("{}/reports/{}", base, filename))
 }
 
@@ -322,7 +326,7 @@ pub fn amend_commit_with_report(report_path: &std::path::Path) -> Result<()> {
     if current_msg.contains("CR-Report:") {
         return Ok(());
     }
-    let new_msg = format!("{}{}", current_msg.trim_end(), report_line);
+    let new_msg = format!("{}{}", current_msg, report_line);
     let status = std::process::Command::new("git")
         .args(["commit", "--amend", "-m", &new_msg])
         .status()
