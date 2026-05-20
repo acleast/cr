@@ -15,15 +15,27 @@
 ## 整体流程
 
 ```
-cr push [git参数...]
+cr push [-f] [git参数...]
         │
         ▼
-1. 调用 copilot -p "<prompt>"
+1. 获取当前 项目名、分支名、commit hash（前7位）
+   构造报告文件名：
+   cr-report-{project}-{branch}-{short-hash}.md
+        │
+        ▼
+2. 检查 -f 参数
+   ├─ 有 -f：在本地报告目录搜索同名报告
+   │         ├─ 找到 → 跳过 Review，直接强制 git push（追加 --force）
+   │         └─ 未找到 → 继续正常 Review 流程
+   └─ 无 -f：继续正常 Review 流程
+        │
+        ▼
+3. 调用 copilot -p "<prompt>"
    实时流式打印输出到终端
    同时捕获完整输出到内存
         │
         ▼
-2. 关键词解析 → APPROVE / REJECT / UNKNOWN
+4. 关键词解析 → APPROVE / REJECT / UNKNOWN
         │
    ┌────┴────┐
 REJECT/UNKNOWN  APPROVE
@@ -31,10 +43,18 @@ REJECT/UNKNOWN  APPROVE
    ▼                ▼
 生成报告          生成报告
 保存本地          保存本地
-打印结论          上传报告到 Nginx（HTTP POST）
-跳过 git push     执行 git push [透传所有参数]
+打印结论          用 git commit --amend 将报告路径追加到 commit message
+跳过 git push     上传报告到 Nginx（HTTP POST）
+                  执行 git push [透传所有参数]
                   打印结论
 ```
+
+### -f 强制推送逻辑说明
+
+- `-f` 是 `cr push` 自身的标志位，不透传给 `git push`
+- 检测到已有报告时，工具自行在透传参数末尾追加 `--force`
+- 报告文件名匹配规则：精确匹配 `cr-report-{project}-{branch}-{short-hash}.md`，确保是同一个 commit 的报告
+- 找到已有报告时，终端提示：`⚡ 检测到已有报告，跳过 Review，强制推送...`
 
 ---
 
@@ -93,12 +113,20 @@ UNKNOWN 时打印警告，提示用户检查 copilot skill 的输出格式。
 
 ## 报告格式（Markdown）
 
-文件命名：`cr-report-{commit-hash}-{timestamp}.md`
+文件命名：`cr-report-{project}-{branch}-{short-hash}.md`
+
+示例：`cr-report-myapp-feature-login-abc1234.md`
+
+- `{project}`：当前 git 仓库目录名（`git rev-parse --show-toplevel` 取最后一段）
+- `{branch}`：当前分支名（`git rev-parse --abbrev-ref HEAD`），特殊字符替换为 `-`
+- `{short-hash}`：当前 commit 的前 7 位 hash
 
 ```markdown
 # CR Review Report
 
 - **时间**: 2026-05-19 14:30:00
+- **项目**: myapp
+- **分支**: feature-login
 - **Git Commit**: abc1234
 - **结论**: ❌ 不建议合并 / ✅ 建议合并 / ⚠️ 无法判断
 
@@ -112,9 +140,25 @@ UNKNOWN 时打印警告，提示用户检查 copilot skill 的输出格式。
 
 ## 执行结果
 
-- 报告已上传: http://your-nginx-server/reports/cr-report-abc1234-20260519.md
+- 报告已上传: http://your-nginx-server/reports/cr-report-myapp-feature-login-abc1234.md
 - Git Push: ✅ 已执行 / ⏭️ 已跳过
 ```
+
+---
+
+## Commit Message 追加报告路径
+
+APPROVE 后、执行 `git push` 之前，用 `git commit --amend --no-edit` 将报告路径追加到最新 commit message 末尾：
+
+```
+原始 commit message 内容
+
+CR-Report: ~/.local/share/cr/reports/cr-report-myapp-feature-login-abc1234.md
+```
+
+- 使用 `--no-edit` 不弹出编辑器，静默追加
+- 追加后 commit hash 会变化（amend 行为），这是预期的
+- 若 amend 失败（如仓库处于 rebase 状态），打印警告但不阻止推送
 
 ---
 
@@ -142,8 +186,9 @@ SMB 方式备选：直接用 `std::fs::copy` 写入挂载路径。
 （copilot 输出实时流式打印）
 ─────────────────────────────────────
 📋 结论: ✅ 建议合并
-📁 报告已保存: ~/.local/share/cr/reports/cr-report-abc1234-20260519.md
-☁️  报告已上传: http://your-nginx-server/reports/cr-report-abc1234-20260519.md
+📁 报告已保存: ~/.local/share/cr/reports/cr-report-myapp-feature-login-abc1234.md
+✏️  已将报告路径追加到 commit message
+☁️  报告已上传: http://your-nginx-server/reports/cr-report-myapp-feature-login-abc1234.md
 🚀 正在执行 git push...
 ✅ Git Push 成功
 ```
@@ -154,8 +199,15 @@ SMB 方式备选：直接用 `std::fs::copy` 写入挂载路径。
 （copilot 输出实时流式打印）
 ─────────────────────────────────────
 📋 结论: ❌ 不建议合并
-📁 报告已保存: ~/.local/share/cr/reports/cr-report-abc1234-20260519.md
+📁 报告已保存: ~/.local/share/cr/reports/cr-report-myapp-feature-login-abc1234.md
 ⏭️  Git Push 已跳过（请查看报告后手动处理）
+```
+
+```
+# -f 且已有报告的情况
+⚡ 检测到已有报告: cr-report-myapp-feature-login-abc1234.md，跳过 Review，强制推送...
+🚀 正在执行 git push --force...
+✅ Git Push 成功
 ```
 
 ---
@@ -190,4 +242,5 @@ cr/
 - `copilot` 命令不存在：打印明确错误信息，退出码非零
 - HTTP 上传失败：打印警告，报告仍保存本地，**不阻止** git push（APPROVE 情况下）
 - SMB 写入失败：同上
+- `git commit --amend` 失败（rebase/merge 状态）：打印警告，不阻止推送
 - `git push` 失败：透传原始错误输出和退出码
