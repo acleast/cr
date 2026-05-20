@@ -67,6 +67,23 @@ token = ""
 path = ""
 "#;
 
+// ── 首次运行错误类型 ──────────────────────────────────────────
+
+/// Returned by load_config() when the config file did not exist and was just created.
+/// The caller (main) should print a message and exit.
+#[derive(Debug)]
+pub struct FirstRunError {
+    pub config_path: PathBuf,
+}
+
+impl std::fmt::Display for FirstRunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "首次运行：已创建默认配置 {}，请编辑后重新运行 cr push", self.config_path.display())
+    }
+}
+
+impl std::error::Error for FirstRunError {}
+
 // ── 配置加载 ──────────────────────────────────────────────────
 
 pub fn config_path() -> Result<PathBuf> {
@@ -77,14 +94,11 @@ pub fn config_path() -> Result<PathBuf> {
 pub fn load_config() -> Result<Config> {
     let path = config_path()?;
     if !path.exists() {
-        // 首次运行：创建默认配置
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         std::fs::write(&path, DEFAULT_CONFIG)?;
-        eprintln!("⚙️  已创建默认配置文件: {}", path.display());
-        eprintln!("   请编辑配置后重新运行 cr push");
-        std::process::exit(1);
+        return Err(anyhow::Error::new(FirstRunError { config_path: path }));
     }
     let content = std::fs::read_to_string(&path)
         .with_context(|| format!("无法读取配置文件: {}", path.display()))?;
@@ -94,6 +108,17 @@ pub fn load_config() -> Result<Config> {
 }
 
 fn main() -> Result<()> {
+    let _config = match load_config() {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            if let Some(first_run) = e.downcast_ref::<FirstRunError>() {
+                eprintln!("⚙️  已创建默认配置文件: {}", first_run.config_path.display());
+                eprintln!("   请编辑配置后重新运行 cr push");
+                std::process::exit(1);
+            }
+            return Err(e);
+        }
+    };
     println!("cr push tool - placeholder");
     Ok(())
 }
