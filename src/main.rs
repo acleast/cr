@@ -107,6 +107,25 @@ pub fn load_config() -> Result<Config> {
     Ok(config)
 }
 
+// ── 报告目录与文件管理 ─────────────────────────────────────────
+
+pub fn reports_dir(config: &Config) -> Result<PathBuf> {
+    let dir = if config.report.local_dir.is_empty() {
+        let base = dirs::data_local_dir().context("无法获取数据目录")?;
+        base.join("cr").join("reports")
+    } else {
+        PathBuf::from(&config.report.local_dir)
+    };
+    std::fs::create_dir_all(&dir)
+        .with_context(|| format!("无法创建报告目录: {}", dir.display()))?;
+    Ok(dir)
+}
+
+pub fn find_existing_report(dir: &std::path::Path, filename: &str) -> Option<PathBuf> {
+    let path = dir.join(filename);
+    if path.exists() { Some(path) } else { None }
+}
+
 // ── Git 信息 ──────────────────────────────────────────────────
 
 #[derive(Debug, Clone)]

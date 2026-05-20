@@ -42,3 +42,20 @@ fn test_report_filename_format() {
     let name = cr::report_filename("myapp", "feature-login", "abc1234");
     assert_eq!(name, "cr-report-myapp-feature-login-abc1234.md");
 }
+
+#[test]
+fn test_find_existing_report_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let report_name = "cr-report-myapp-main-abc1234.md";
+    std::fs::write(dir.path().join(report_name), "content").unwrap();
+    let result = cr::find_existing_report(dir.path(), report_name);
+    assert!(result.is_some());
+    assert_eq!(result.unwrap().file_name().unwrap(), report_name);
+}
+
+#[test]
+fn test_find_existing_report_not_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let result = cr::find_existing_report(dir.path(), "cr-report-myapp-main-abc1234.md");
+    assert!(result.is_none());
+}
