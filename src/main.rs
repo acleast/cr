@@ -338,7 +338,25 @@ pub fn amend_commit_with_report(report_path: &std::path::Path) -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    let _config = match load_config() {
+    // ── 解析参数 ──────────────────────────────────────────────
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+
+    // 第一个参数必须是 "push"
+    if raw_args.first().map(|s| s.as_str()) != Some("push") {
+        eprintln!("用法: cr push [-f] [git push 参数...]");
+        std::process::exit(1);
+    }
+
+    // 从剩余参数中提取 -f 标志（不透传给 git）
+    let rest: Vec<String> = raw_args.into_iter().skip(1).collect();
+    let force_flag = rest.iter().any(|a| a == "-f");
+    let git_args: Vec<&str> = rest.iter()
+        .filter(|a| a.as_str() != "-f")
+        .map(|s| s.as_str())
+        .collect();
+
+    // ── 加载配置 ──────────────────────────────────────────────
+    let config = match load_config() {
         Ok(cfg) => cfg,
         Err(e) => {
             if let Some(first_run) = e.downcast_ref::<FirstRunError>() {
@@ -349,6 +367,102 @@ fn main() -> Result<()> {
             return Err(e);
         }
     };
-    println!("cr push tool - placeholder");
-    Ok(())
+
+    // ── 获取 Git 信息 ─────────────────────────────────────────
+    let info = get_git_info()?;
+    let filename = report_filename(&info.project, &info.branch, &info.short_hash);
+    let reports_dir = reports_dir(&config)?;
+    let report_path = reports_dir.join(&filename);
+
+    // ── -f 强制推送：检查已有报告 ─────────────────────────────
+    if force_flag {
+        if let Some(existing) = find_existing_report(&reports_dir, &filename) {
+            println!("⚡ 检测到已有报告: {}，跳过 Review，强制推送...", filename);
+            let mut push_cmd_args = vec!["push"];
+            push_cmd_args.extend_from_slice(&git_args);
+            push_cmd_args.push("--force");
+            println!("🚀 正在执行 git push --force...");
+            let status = std::process::Command::new("git")
+                .args(&push_cmd_args)
+                .status()
+                .context("无法执行 git push")?;
+            println!("📁 已有报告位置: {}", existing.display());
+            std::process::exit(status.code().unwrap_or(1));
+        }
+        // 未找到已有报告，继续正常 Review 流程
+    }
+
+    // ── 执行 Copilot Review ───────────────────────────────────
+    println!("🔍 正在执行 Copilot Review...");
+    println!("─────────────────────────────────────");
+    let copilot_output = run_copilot(&config.copilot.prompt)?;
+    println!("─────────────────────────────────────");
+
+    // ── 解析结论 ──────────────────────────────────────────────
+    let verdict = parse_verdict(&copilot_output);
+    let verdict_display = match &verdict {
+        Verdict::Approve => "✅ 建议合并",
+        Verdict::Reject  => "❌ 不建议合并",
+        Verdict::Unknown => "⚠️ 无法判断（保守处理，跳过推送）",
+    };
+    if verdict == Verdict::Unknown {
+        eprintln!("⚠️  警告: Copilot 输出中未检测到明确结论，请检查 copilot skill 配置");
+    }
+    println!("📋 结论: {}", verdict_display);
+
+    match verdict {
+        Verdict::Approve => {
+            // ── 生成并保存报告（先不含上传 URL）──────────────
+            let report_content_tmp = generate_report(&info, &copilot_output, &Verdict::Approve, None, false);
+            std::fs::write(&report_path, &report_content_tmp)?;
+            println!("📁 报告已保存: {}", report_path.display());
+
+            // ── Amend commit，追加报告路径 ────────────────────
+            match amend_commit_with_report(&report_path) {
+                Ok(()) => println!("✏️  已将报告路径追加到 commit message"),
+                Err(e) => eprintln!("⚠️  git commit --amend 失败（已跳过）: {}", e),
+            }
+
+            // ── 上传报告 ──────────────────────────────────────
+            let upload_url = match upload_report(&config, &filename, &report_content_tmp) {
+                Ok(url) => {
+                    println!("☁️  报告已上传: {}", url);
+                    Some(url)
+                }
+                Err(e) => {
+                    eprintln!("⚠️  报告上传失败（已跳过）: {}", e);
+                    None
+                }
+            };
+
+            // ── 更新报告（含上传 URL 和 push 结果）────────────
+            let final_content = generate_report(
+                &info, &copilot_output, &Verdict::Approve,
+                upload_url.as_deref(), true,
+            );
+            std::fs::write(&report_path, &final_content)?;
+
+            // ── 执行 git push ─────────────────────────────────
+            let mut push_args = vec!["push"];
+            push_args.extend_from_slice(&git_args);
+            println!("🚀 正在执行 git push...");
+            let status = std::process::Command::new("git")
+                .args(&push_args)
+                .status()
+                .context("无法执行 git push")?;
+            if status.success() {
+                println!("✅ Git Push 成功");
+            } else {
+                eprintln!("❌ Git Push 失败");
+            }
+            std::process::exit(status.code().unwrap_or(1));
+        }
+        Verdict::Reject | Verdict::Unknown => {
+            let report_content = generate_report(&info, &copilot_output, &verdict, None, false);
+            std::fs::write(&report_path, &report_content)?;
+            println!("📁 报告已保存: {}", report_path.display());
+            println!("⏭️  Git Push 已跳过（请查看报告后手动处理）");
+            std::process::exit(1);
+        }
+    }
 }
