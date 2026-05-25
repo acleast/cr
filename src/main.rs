@@ -17,7 +17,15 @@ pub struct Config {
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct CopilotConfig {
+    #[serde(default = "default_ai_command")]
+    pub command: String,
+    #[serde(default)]
+    pub extra_args: Vec<String>,
     pub prompt: String,
+}
+
+fn default_ai_command() -> String {
+    "copilot".to_string()
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]
@@ -52,7 +60,11 @@ pub struct SmbUploadConfig {
 // ── 默认配置内容 ──────────────────────────────────────────────
 
 const DEFAULT_CONFIG: &str = r#"[copilot]
-prompt = "review最近提交的代码，最后总结是否建议合并"
+# 可选：copilot / codex / claude（默认 copilot）
+command = "copilot"
+# 可选：附加参数，如 ["--autopilot", "--yolo", "--allow-all", "--max-autopilot-continues", "10"]
+extra_args = []
+prompt = "review最近提交的代码，使用中文输出报告，在报告中指明建议合并还是不建议合并"
 
 [report]
 local_dir = ""
@@ -61,7 +73,7 @@ local_dir = ""
 method = "http"
 
 [upload.http]
-url = "http://your-nginx-server/upload"
+url = "http://172.28.87.30:8090/upload"
 token = ""
 
 [upload.smb]
@@ -198,6 +210,7 @@ pub struct GitInfo {
     pub project: String,
     pub branch: String,
     pub short_hash: String,
+    pub author: String,
 }
 
 pub fn sanitize_name(s: &str) -> String {
@@ -206,8 +219,11 @@ pub fn sanitize_name(s: &str) -> String {
         .collect()
 }
 
-pub fn report_filename(project: &str, branch: &str, short_hash: &str) -> String {
-    format!("cr-report-{}-{}-{}.md", project, branch, short_hash)
+pub fn report_filename(project: &str, branch: &str, short_hash: &str, author: &str, issue: Option<&str>) -> String {
+    match issue {
+        Some(n) => format!("cr-report-{}-{}-{}-{}-#{}.md", project, branch, short_hash, author, n),
+        None    => format!("cr-report-{}-{}-{}-{}.md", project, branch, short_hash, author),
+    }
 }
 
 fn run_git(args: &[&str]) -> Result<String> {
@@ -237,26 +253,143 @@ pub fn get_git_info() -> Result<GitInfo> {
 
     let short_hash = run_git(&["rev-parse", "--short=7", "HEAD"])?;
 
-    Ok(GitInfo { project, branch, short_hash })
+    let author_raw = run_git(&["log", "-1", "--format=%an"])?;
+    let author = sanitize_name(&author_raw);
+
+    Ok(GitInfo { project, branch, short_hash, author })
+}
+
+/// 从 refspec 目标端提取纯分支名：
+/// - 去掉 `refs/heads/`、`refs/for/` 前缀
+/// - 截断 `%`（Gerrit push options）及其后内容
+/// - 截断 `~`（如 `branch~2`）
+fn extract_branch_name(refspec_target: &str) -> String {
+    let s = refspec_target
+        .trim_start_matches("refs/heads/")
+        .trim_start_matches("refs/for/");
+    // 截断 Gerrit push options（%r=xxx, %topic=xxx ...）
+    let s = s.split('%').next().unwrap_or(s);
+    // 截断 ~N
+    let s = s.split('~').next().unwrap_or(s);
+    sanitize_name(s.trim())
+}
+
+/// 解析 git push 实际要推送到的远端分支名。
+///
+/// 解析优先级：
+/// 1. git_args 中形如 `refs/heads/foo`、`HEAD:foo`、`local:remote` 的显式 refspec
+/// 2. git_args 中的单个裸名（如 `review`），查 .git/config push refspec
+/// 3. 当前分支在 .git/config 中配置的 merge 引用（tracking branch）
+/// 4. 回退到本地分支名
+pub fn resolve_remote_branch(local_branch: &str, git_args: &[&str]) -> String {
+    // 1. 从 git_args 里找显式 refspec（跳过 --flags 和 remote 名）
+    for arg in git_args.iter().filter(|a| !a.starts_with('-')) {
+        if let Some(remote) = arg.strip_prefix("HEAD:") {
+            return extract_branch_name(remote);
+        }
+        if arg.contains(':') {
+            // local:remote 形式，取冒号后半部分
+            let remote = arg.splitn(2, ':').nth(1).unwrap_or("");
+            if !remote.is_empty() {
+                return extract_branch_name(remote);
+            }
+        }
+    }
+
+    // 2. git_args 中的单个裸名可能是 .git/config 里定义的 push remote shorthand
+    //    先收集所有非 flag、非 remote-url 的裸参数
+    let bare: Vec<&str> = git_args.iter()
+        .filter(|a| !a.starts_with('-') && !a.contains("://") && !a.contains('@'))
+        .copied()
+        .collect();
+
+    // bare[0] 通常是 remote 名（如 origin），bare[1] 是 refspec
+    if bare.len() >= 2 {
+        let refspec = bare[1];
+        if refspec.contains(':') {
+            let remote = refspec.splitn(2, ':').nth(1).unwrap_or("");
+            if !remote.is_empty() {
+                return extract_branch_name(remote);
+            }
+        }
+        return extract_branch_name(refspec);
+    }
+
+    // remote 名（bare[0]），查 .git/config 该 remote 的 push refspec
+    let remote_name = bare.first().copied().unwrap_or("origin");
+    let push_refspec_key = format!("remote.{}.push", remote_name);
+    if let Ok(refspec) = run_git(&["config", "--get", &push_refspec_key]) {
+        // refspec 可能是 refs/heads/foo 或 HEAD:refs/for/foo%r=xxx
+        let target = if refspec.contains(':') {
+            refspec.splitn(2, ':').nth(1).unwrap_or(&refspec).to_string()
+        } else {
+            refspec
+        };
+        let branch = extract_branch_name(&target);
+        if !branch.is_empty() {
+            return branch;
+        }
+    }
+
+    // 3. 查当前分支的 tracking merge ref：branch.<name>.merge
+    let merge_key = format!("branch.{}.merge", local_branch);
+    if let Ok(merge_ref) = run_git(&["config", "--get", &merge_key]) {
+        let branch = extract_branch_name(&merge_ref);
+        if !branch.is_empty() {
+            return branch;
+        }
+    }
+
+    // 4. 回退：使用本地分支名
+    local_branch.to_string()
+}
+
+/// 从 commit message 中提取第一个 #数字 单号，如 "#16381"
+pub fn extract_issue_number(commit_msg: &str) -> Option<String> {
+    for word in commit_msg.split_whitespace() {
+        let w = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '#');
+        if w.starts_with('#') {
+            let digits: String = w[1..].chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !digits.is_empty() {
+                return Some(digits);
+            }
+        }
+    }
+    None
 }
 
 // ── Copilot 执行 ──────────────────────────────────────────────
 
-pub fn run_copilot(prompt: &str) -> Result<String> {
-    let mut child = std::process::Command::new("copilot")
+pub fn run_copilot(command: &str, extra_args: &[String], prompt: &str) -> Result<String> {
+    // Windows 上 npm 全局命令实际是 .cmd 脚本，需通过 cmd /C 调用
+    #[cfg(target_os = "windows")]
+    let mut child = {
+        let mut all_args: Vec<&str> = vec!["/C", command];
+        all_args.extend(extra_args.iter().map(|s| s.as_str()));
+        all_args.extend(["-p", prompt]);
+        std::process::Command::new("cmd")
+            .args(&all_args)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::inherit())
+            .spawn()
+            .with_context(|| format!("无法启动 {} 命令，请确认已安装并在 PATH 中", command))?
+    };
+    #[cfg(not(target_os = "windows"))]
+    let mut child = std::process::Command::new(command)
+        .args(extra_args)
         .args(["-p", prompt])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::inherit())
         .spawn()
-        .context("无法启动 copilot 命令，请确认已安装并在 PATH 中")?;
+        .with_context(|| format!("无法启动 {} 命令，请确认已安装并在 PATH 中", command))?;
 
-    let stdout = child.stdout.take().context("无法获取 copilot stdout")?;
+    let stdout = child.stdout.take().context("无法获取 AI 命令的 stdout")?;
     let reader = BufReader::new(stdout);
     let mut full_output = String::new();
     let stdout_handle = std::io::stdout();
 
     for line in reader.lines() {
-        let line = line.context("读取 copilot 输出时出错")?;
+        let line = line.context("读取 AI 命令输出时出错")?;
         {
             let mut out = stdout_handle.lock();
             out.write_all(line.as_bytes()).context("写入终端失败")?;
@@ -267,9 +400,9 @@ pub fn run_copilot(prompt: &str) -> Result<String> {
         full_output.push('\n');
     }
 
-    let status = child.wait().context("等待 copilot 进程结束时出错")?;
+    let status = child.wait().context("等待 AI 命令进程结束时出错")?;
     if !status.success() {
-        anyhow::bail!("copilot 命令退出码非零: {:?}", status.code());
+        anyhow::bail!("{} 命令退出码非零: {:?}", command, status.code());
     }
     Ok(full_output)
 }
@@ -316,17 +449,43 @@ fn upload_smb(cfg: &SmbUploadConfig, filename: &str, content: &str) -> Result<St
     Ok(dest.display().to_string())
 }
 
+// ── 配置加载辅助 ─────────────────────────────────────────────
+
+fn load_config_or_exit() -> Result<Config> {
+    match load_config() {
+        Ok(cfg) => Ok(cfg),
+        Err(e) => {
+            if let Some(first_run) = e.downcast_ref::<FirstRunError>() {
+                eprintln!("⚙️  已创建默认配置文件: {}", first_run.config_path.display());
+                eprintln!("   请编辑配置后重新运行");
+                std::process::exit(1);
+            }
+            Err(e)
+        }
+    }
+}
+
 // ── Commit Amend ─────────────────────────────────────────────
 
-pub fn amend_commit_with_report(report_path: &std::path::Path) -> Result<()> {
-    // 获取当前 commit message
+pub fn amend_commit_with_report(filename: &str, verdict: &Verdict, command: &str) -> Result<()> {
     let current_msg = run_git(&["log", "-1", "--format=%B"])?;
-    let report_line = format!("\nCR-Report: {}", report_path.display());
-    // 避免重复追加
-    if current_msg.contains("CR-Report:") {
-        return Ok(());
-    }
-    let new_msg = format!("{}{}", current_msg, report_line);
+    let verdict_str = match verdict {
+        Verdict::Approve => "建议合并",
+        Verdict::Reject  => "不建议合并",
+        Verdict::Unknown => "无法判断",
+    };
+    let report_line = format!("CR-Report: {}  [{}] [{}]", filename, verdict_str, command);
+
+    // 若已有 CR-Report 行则替换，否则追加
+    let new_msg = if current_msg.contains("CR-Report:") {
+        current_msg
+            .lines()
+            .map(|l| if l.starts_with("CR-Report:") { report_line.as_str() } else { l })
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        format!("{}\n{}", current_msg.trim_end(), report_line)
+    };
     let status = std::process::Command::new("git")
         .args(["commit", "--amend", "-m", &new_msg])
         .status()
@@ -341,9 +500,39 @@ fn main() -> Result<()> {
     // ── 解析参数 ──────────────────────────────────────────────
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
 
+    let subcmd = raw_args.first().map(|s| s.as_str());
+
+    // ── 子命令：upload-report <文件路径> ─────────────────────
+    if subcmd == Some("upload-report") {
+        let file_path = raw_args.get(1).map(|s| s.as_str()).unwrap_or("");
+        if file_path.is_empty() {
+            eprintln!("用法: cr upload-report <报告文件路径>");
+            std::process::exit(1);
+        }
+        let path = std::path::Path::new(file_path);
+        let filename = path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("report.md");
+        let content = std::fs::read_to_string(path)
+            .with_context(|| format!("无法读取文件: {}", file_path))?;
+        let config = load_config_or_exit()?;
+        match upload_report(&config, filename, &content) {
+            Ok(url) => {
+                println!("☁️  报告已上传: {}", url);
+                return Ok(());
+            }
+            Err(e) => {
+                eprintln!("❌ 上传失败: {}", e);
+                std::process::exit(1);
+            }
+        }
+    }
+
     // 第一个参数必须是 "push"
-    if raw_args.first().map(|s| s.as_str()) != Some("push") {
-        eprintln!("用法: cr push [-f] [git push 参数...]");
+    if subcmd != Some("push") {
+        eprintln!("用法:");
+        eprintln!("  cr push [-f] [git push 参数...]");
+        eprintln!("  cr upload-report <报告文件路径>");
         std::process::exit(1);
     }
 
@@ -356,21 +545,14 @@ fn main() -> Result<()> {
         .collect();
 
     // ── 加载配置 ──────────────────────────────────────────────
-    let config = match load_config() {
-        Ok(cfg) => cfg,
-        Err(e) => {
-            if let Some(first_run) = e.downcast_ref::<FirstRunError>() {
-                eprintln!("⚙️  已创建默认配置文件: {}", first_run.config_path.display());
-                eprintln!("   请编辑配置后重新运行 cr push");
-                std::process::exit(1);
-            }
-            return Err(e);
-        }
-    };
+    let config = load_config_or_exit()?;
 
     // ── 获取 Git 信息 ─────────────────────────────────────────
     let info = get_git_info()?;
-    let filename = report_filename(&info.project, &info.branch, &info.short_hash);
+    let remote_branch = resolve_remote_branch(&info.branch, &git_args);
+    let commit_msg = run_git(&["log", "-1", "--format=%s"]).unwrap_or_default();
+    let issue = extract_issue_number(&commit_msg);
+    let filename = report_filename(&info.project, &remote_branch, &info.short_hash, &info.author, issue.as_deref());
     let reports_dir = reports_dir(&config)?;
     let report_path = reports_dir.join(&filename);
 
@@ -392,11 +574,19 @@ fn main() -> Result<()> {
         // 未找到已有报告，继续正常 Review 流程
     }
 
-    // ── 执行 Copilot Review ───────────────────────────────────
-    println!("🔍 正在执行 Copilot Review...");
-    println!("─────────────────────────────────────");
-    let copilot_output = run_copilot(&config.copilot.prompt)?;
-    println!("─────────────────────────────────────");
+    // ── 检查是否已有本次 commit 的报告，有则复用 ─────────────
+    let copilot_output = if let Some(existing) = find_existing_report(&reports_dir, &filename) {
+        println!("📋 检测到已有报告: {}，跳过 Review，复用报告内容...", filename);
+        std::fs::read_to_string(&existing)
+            .with_context(|| format!("无法读取已有报告: {}", existing.display()))?
+    } else {
+        // ── 执行 AI Review ────────────────────────────────────
+        println!("🔍 正在执行 {} Review...", config.copilot.command);
+        println!("─────────────────────────────────────");
+        let output = run_copilot(&config.copilot.command, &config.copilot.extra_args, &config.copilot.prompt)?;
+        println!("─────────────────────────────────────");
+        output
+    };
 
     // ── 解析结论 ──────────────────────────────────────────────
     let verdict = parse_verdict(&copilot_output);
@@ -410,59 +600,54 @@ fn main() -> Result<()> {
     }
     println!("📋 结论: {}", verdict_display);
 
-    match verdict {
-        Verdict::Approve => {
-            // ── 生成并保存报告（先不含上传 URL）──────────────
-            let report_content_tmp = generate_report(&info, &copilot_output, &Verdict::Approve, None, false);
-            std::fs::write(&report_path, &report_content_tmp)?;
-            println!("📁 报告已保存: {}", report_path.display());
+    let do_push = verdict == Verdict::Approve;
 
-            // ── Amend commit，追加报告路径 ────────────────────
-            match amend_commit_with_report(&report_path) {
-                Ok(()) => println!("✏️  已将报告路径追加到 commit message"),
-                Err(e) => eprintln!("⚠️  git commit --amend 失败（已跳过）: {}", e),
-            }
+    // ── 生成并保存报告（先不含上传 URL）──────────────────────
+    let report_content_tmp = generate_report(&info, &copilot_output, &verdict, None, do_push);
+    std::fs::write(&report_path, &report_content_tmp)?;
+    println!("📁 报告已保存: {}", report_path.display());
 
-            // ── 上传报告 ──────────────────────────────────────
-            let upload_url = match upload_report(&config, &filename, &report_content_tmp) {
-                Ok(url) => {
-                    println!("☁️  报告已上传: {}", url);
-                    Some(url)
-                }
-                Err(e) => {
-                    eprintln!("⚠️  报告上传失败（已跳过）: {}", e);
-                    None
-                }
-            };
-
-            // ── 更新报告（含上传 URL 和 push 结果）────────────
-            let final_content = generate_report(
-                &info, &copilot_output, &Verdict::Approve,
-                upload_url.as_deref(), true,
-            );
-            std::fs::write(&report_path, &final_content)?;
-
-            // ── 执行 git push ─────────────────────────────────
-            let mut push_args = vec!["push"];
-            push_args.extend_from_slice(&git_args);
-            println!("🚀 正在执行 git push...");
-            let status = std::process::Command::new("git")
-                .args(&push_args)
-                .status()
-                .context("无法执行 git push")?;
-            if status.success() {
-                println!("✅ Git Push 成功");
-            } else {
-                eprintln!("❌ Git Push 失败");
-            }
-            std::process::exit(status.code().unwrap_or(1));
+    // ── Amend commit，追加报告路径 ────────────────────────────
+    if do_push {
+        match amend_commit_with_report(&filename, &verdict, &config.copilot.command) {
+            Ok(()) => println!("✏️  已将报告信息追加到 commit message"),
+            Err(e) => eprintln!("⚠️  git commit --amend 失败（已跳过）: {}", e),
         }
-        Verdict::Reject | Verdict::Unknown => {
-            let report_content = generate_report(&info, &copilot_output, &verdict, None, false);
-            std::fs::write(&report_path, &report_content)?;
-            println!("📁 报告已保存: {}", report_path.display());
-            println!("⏭️  Git Push 已跳过（请查看报告后手动处理）");
-            std::process::exit(1);
+    }
+
+    // ── 上传报告（无论结论如何）──────────────────────────────
+    let upload_url = match upload_report(&config, &filename, &report_content_tmp) {
+        Ok(url) => {
+            println!("☁️  报告已上传: {}", url);
+            Some(url)
         }
+        Err(e) => {
+            eprintln!("⚠️  报告上传失败（已跳过）: {}", e);
+            None
+        }
+    };
+
+    // ── 更新报告（含上传 URL）────────────────────────────────
+    let final_content = generate_report(&info, &copilot_output, &verdict, upload_url.as_deref(), do_push);
+    std::fs::write(&report_path, &final_content)?;
+
+    // ── 按结论决定是否 git push ───────────────────────────────
+    if do_push {
+        let mut push_args = vec!["push"];
+        push_args.extend_from_slice(&git_args);
+        println!("🚀 正在执行 git push...");
+        let status = std::process::Command::new("git")
+            .args(&push_args)
+            .status()
+            .context("无法执行 git push")?;
+        if status.success() {
+            println!("✅ Git Push 成功");
+        } else {
+            eprintln!("❌ Git Push 失败");
+        }
+        std::process::exit(status.code().unwrap_or(1));
+    } else {
+        println!("⏭️  Git Push 已跳过（请查看报告后手动处理）");
+        std::process::exit(1);
     }
 }
