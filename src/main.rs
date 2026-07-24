@@ -60,10 +60,19 @@ pub struct SmbUploadConfig {
 // ── 默认配置内容 ──────────────────────────────────────────────
 
 const DEFAULT_CONFIG: &str = r#"[copilot]
-# 可选：copilot / codex / claude（默认 copilot）
+# 默认使用 copilot；prompt 会自动追加到 extra_args 之后。
+# 等价命令：
+# copilot --autopilot --yolo --allow-all --max-autopilot-continues 10 -p "<prompt>"
 command = "copilot"
-# 可选：附加参数，如 ["--autopilot", "--yolo", "--allow-all", "--max-autopilot-continues", "10"]
-extra_args = []
+extra_args = ["--autopilot", "--yolo", "--allow-all", "--max-autopilot-continues", "10", "-p"]
+
+# 如需改用 codex：
+# command = "codex"
+# extra_args = ["exec", "--dangerously-bypass-approvals-and-sandbox"]
+#
+# 如需改用 claude code：
+# command = "claude"
+# extra_args = ["-p"]
 prompt = "review最近提交的代码，使用中文输出报告，在报告中指明建议合并还是不建议合并"
 
 [report]
@@ -366,7 +375,7 @@ pub fn run_copilot(command: &str, extra_args: &[String], prompt: &str) -> Result
     let mut child = {
         let mut all_args: Vec<&str> = vec!["/C", command];
         all_args.extend(extra_args.iter().map(|s| s.as_str()));
-        all_args.extend(["-p", prompt]);
+        all_args.push(prompt);
         std::process::Command::new("cmd")
             .args(&all_args)
             .stdout(std::process::Stdio::piped())
@@ -377,7 +386,7 @@ pub fn run_copilot(command: &str, extra_args: &[String], prompt: &str) -> Result
     #[cfg(not(target_os = "windows"))]
     let mut child = std::process::Command::new(command)
         .args(extra_args)
-        .args(["-p", prompt])
+        .arg(prompt)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::inherit())
         .spawn()

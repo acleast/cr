@@ -40,8 +40,8 @@ fn test_sanitize_branch_name() {
 
 #[test]
 fn test_report_filename_format() {
-    let name = cr::report_filename("myapp", "feature-login", "abc1234");
-    assert_eq!(name, "cr-report-myapp-feature-login-abc1234.md");
+    let name = cr::report_filename("myapp", "feature-login", "abc1234", "Alice", None);
+    assert_eq!(name, "cr-report-myapp-feature-login-abc1234-Alice.md");
 }
 
 #[test]
@@ -87,6 +87,7 @@ fn test_generate_report_contains_key_fields() {
         project: "myapp".to_string(),
         branch: "main".to_string(),
         short_hash: "abc1234".to_string(),
+        author: "Alice".to_string(),
     };
     let report = cr::generate_report(
         &info,
@@ -102,4 +103,41 @@ fn test_generate_report_contains_key_fields() {
     assert!(report.contains("这是 copilot 的输出内容"));
     assert!(report.contains("http://server/reports/"));
     assert!(report.contains("✅ 已执行"));
+}
+
+#[test]
+fn test_run_copilot_uses_configured_args_without_implicit_prompt_flag() {
+    let output = cr::run_copilot("printf", &["%s".to_string()], "codex prompt").unwrap();
+    assert_eq!(output, "codex prompt\n");
+}
+
+#[test]
+fn test_first_run_default_config_uses_full_copilot_args() {
+    let dir = tempfile::tempdir().unwrap();
+    let old_config_home = std::env::var_os("XDG_CONFIG_HOME");
+    std::env::set_var("XDG_CONFIG_HOME", dir.path());
+
+    let err = cr::load_config().unwrap_err();
+    let first_run = err.downcast_ref::<cr::FirstRunError>().unwrap();
+    let content = std::fs::read_to_string(&first_run.config_path).unwrap();
+    let config: cr::Config = toml::from_str(&content).unwrap();
+
+    assert_eq!(config.copilot.command, "copilot");
+    assert_eq!(
+        config.copilot.extra_args,
+        vec![
+            "--autopilot",
+            "--yolo",
+            "--allow-all",
+            "--max-autopilot-continues",
+            "10",
+            "-p"
+        ]
+    );
+    assert!(content.contains("如需改用 codex"));
+
+    match old_config_home {
+        Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
+        None => std::env::remove_var("XDG_CONFIG_HOME"),
+    }
 }
